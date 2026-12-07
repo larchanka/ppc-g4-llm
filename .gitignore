@@ -1,6 +1,27 @@
+# Build outputs & binaries
 build/
-.venv/
+*.o
+*.dSYM/
+ppc_llm_host
+ppc_llm_g4
+test_kernels
+test_kernels_g4
+
+# Model weights
 *.g4lm
+*.safetensors
+*.bin
+*.gguf
+
+# Python
+.venv/
 __pycache__/
 *.pyc
+*.pyo
+.pytest_cache/
+*.egg-info/
+
+# OS & Editors
 .DS_Store
+.vscode/
+.idea/
