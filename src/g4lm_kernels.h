@@ -297,13 +297,27 @@ void quantize_row_q8_altivec(const float *x, int8_t *xq, float *xs,
     }
 }
 
+/* Pack lane 3 (the vec_sums result) of four __vector signed int vectors (a, b, c, d)
+ * into a single __vector signed int { a[3], b[3], c[3], d[3] } without touching memory.
+ * Big-Endian lane indices: 0, 1, 2, 3 (bytes 12..15 = lane 3). */
+static inline __vector signed int altivec_pack_lane3_s32(
+    __vector signed int a, __vector signed int b,
+    __vector signed int c, __vector signed int d) {
+    /* vec_mergel({a0,a1,a2,a3}, {b0,b1,b2,b3}) = {a2, b2, a3, b3} */
+    __vector signed int ab = vec_mergel(a, b);
+    __vector signed int cd = vec_mergel(c, d);
+    /* Permute bytes 8..15 of ab ({a3, b3}) and bytes 8..15 of cd ({c3, d3}) */
+    const __vector unsigned char perm = (__vector unsigned char){
+        8, 9, 10, 11, 12, 13, 14, 15,
+        24, 25, 26, 27, 28, 29, 30, 31
+    };
+    return vec_perm(ab, cd, perm);
+}
+
 /* Dot product of one 32-element Q4_G4 block (16 packed nibble bytes, 16-byte aligned)
  * with preloaded int8 activations x_lo (0..15) and x_hi (16..31).
- * Big-Endian lane layout: byte j sits in lane j (lane 0 = bits 127..120).
- *   low nibble  (w_raw & 0x0F) -> elements 0..15  (paired with x_lo)
- *   high nibble (w_raw >> 4)   -> elements 16..31 (paired with x_hi)
- * Uses vmsummbm via vec_msum(signed char, unsigned char, signed int). */
-static inline int32_t altivec_q4_block_dot(
+ * Returns vec_sums result with the 32-element int32 sum in lane 3 (zero memory traffic). */
+static inline __vector signed int altivec_q4_block_sumv(
     const uint8_t *qptr, __vector signed char x_lo, __vector signed char x_hi,
     __vector unsigned char v_mask, __vector unsigned char v_shift4,
     __vector signed int v_zero) {
@@ -312,7 +326,7 @@ static inline int32_t altivec_q4_block_dot(
     __vector unsigned char w_hi = vec_sr(w_raw, v_shift4);
     __vector signed int acc = vec_msum(x_lo, w_lo, v_zero);
     acc = vec_msum(x_hi, w_hi, acc);
-    return altivec_hsum_s32(acc);
+    return vec_sums(acc, v_zero);
 }
 
 void matmul_q4_g4_altivec(float *xout, const int8_t *xq, const float *xs,
@@ -324,19 +338,24 @@ void matmul_q4_g4_altivec(float *xout, const int8_t *xq, const float *xs,
     size_t scales_padded = soa_scales_padded(n);
     size_t row_bytes = scales_padded + (size_t)n_blocks * 16;
 
-    /* Prefetch matrix weight stream 0 (always closed via vec_dss(0) before return). */
     uint32_t row_qwords = (uint32_t)(row_bytes / 16);
-    uint32_t ctrl = altivec_dst_control(row_qwords < 32 ? row_qwords : 0u,
-                                        (uint32_t)(d < 256 ? d : 0),
-                                        (uint32_t)(row_bytes <= 65535 ? row_bytes : 0));
-    vec_dst(w, (int)ctrl, 0);
+    uint32_t dst_bsize = row_qwords < 32 ? row_qwords : 0u;
+    uint32_t dst_stride = row_bytes <= 65535 ? (uint32_t)row_bytes : 0u;
 
     const __vector unsigned char v_mask = vec_splat_u8(15);
     const __vector unsigned char v_shift4 = vec_splat_u8(4);
     const __vector signed int v_zero = vec_splat_s32(0);
+    const __vector float v_zero_f = (__vector float){0.0f, 0.0f, 0.0f, 0.0f};
 
     int i = 0;
     for (; i + 4 <= d; i += 4) {
+        /* Re-issue vec_dst every 256 rows so hardware prefetch never stops on large matrices. */
+        if ((i & 255) == 0) {
+            int rem = d - i;
+            uint32_t ctrl = altivec_dst_control(dst_bsize, (uint32_t)(rem < 256 ? rem : 0), dst_stride);
+            vec_dst(w + (size_t)i * row_bytes, (int)ctrl, 0);
+        }
+
         const uint8_t *s0 = w + (size_t)(i + 0) * row_bytes;
         const uint8_t *s1 = w + (size_t)(i + 1) * row_bytes;
         const uint8_t *s2 = w + (size_t)(i + 2) * row_bytes;
@@ -346,31 +365,45 @@ void matmul_q4_g4_altivec(float *xout, const int8_t *xq, const float *xs,
         const uint8_t *q2 = s2 + scales_padded;
         const uint8_t *q3 = s3 + scales_padded;
 
-        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        __vector float v_acc = v_zero_f;
 
         for (int b = 0; b < n_blocks; b++) {
             const int8_t *xb = xq + (size_t)b * G4LM_BLOCK_SIZE;
             __vector signed char x_lo = vec_ld(0, xb);
             __vector signed char x_hi = vec_ld(16, xb);
-            float x_s = xs[b];
-            int32_t zp_corr = 8 * x_sum_block[b];
             size_t qoff = (size_t)b * 16;
             size_t soff = (size_t)b * 4;
 
-            int32_t d0 = altivec_q4_block_dot(q0 + qoff, x_lo, x_hi, v_mask, v_shift4, v_zero) - zp_corr;
-            int32_t d1 = altivec_q4_block_dot(q1 + qoff, x_lo, x_hi, v_mask, v_shift4, v_zero) - zp_corr;
-            int32_t d2 = altivec_q4_block_dot(q2 + qoff, x_lo, x_hi, v_mask, v_shift4, v_zero) - zp_corr;
-            int32_t d3 = altivec_q4_block_dot(q3 + qoff, x_lo, x_hi, v_mask, v_shift4, v_zero) - zp_corr;
+            __vector signed int r0 = altivec_q4_block_sumv(q0 + qoff, x_lo, x_hi, v_mask, v_shift4, v_zero);
+            __vector signed int r1 = altivec_q4_block_sumv(q1 + qoff, x_lo, x_hi, v_mask, v_shift4, v_zero);
+            __vector signed int r2 = altivec_q4_block_sumv(q2 + qoff, x_lo, x_hi, v_mask, v_shift4, v_zero);
+            __vector signed int r3 = altivec_q4_block_sumv(q3 + qoff, x_lo, x_hi, v_mask, v_shift4, v_zero);
 
-            acc0 += (float)d0 * (READ_BEF32(s0 + soff) * x_s);
-            acc1 += (float)d1 * (READ_BEF32(s1 + soff) * x_s);
-            acc2 += (float)d2 * (READ_BEF32(s2 + soff) * x_s);
-            acc3 += (float)d3 * (READ_BEF32(s3 + soff) * x_s);
+            __vector signed int v_dots = altivec_pack_lane3_s32(r0, r1, r2, r3);
+            int32_t zp_corr = 8 * x_sum_block[b];
+            __vector signed int v_zp = (__vector signed int){zp_corr, zp_corr, zp_corr, zp_corr};
+            __vector float v_f = vec_ctf(vec_sub(v_dots, v_zp), 0);
+
+            float x_s = xs[b];
+            __vector float v_scales = (__vector float){
+                READ_BEF32(s0 + soff) * x_s,
+                READ_BEF32(s1 + soff) * x_s,
+                READ_BEF32(s2 + soff) * x_s,
+                READ_BEF32(s3 + soff) * x_s
+            };
+            v_acc = vec_madd(v_f, v_scales, v_acc);
         }
-        xout[i + 0] = acc0;
-        xout[i + 1] = acc1;
-        xout[i + 2] = acc2;
-        xout[i + 3] = acc3;
+
+        if ((((uintptr_t)(xout + i)) & 15u) == 0u) {
+            vec_st(v_acc, 0, xout + i);
+        } else {
+            float tmp[4] __attribute__((aligned(16)));
+            vec_st(v_acc, 0, tmp);
+            xout[i + 0] = tmp[0];
+            xout[i + 1] = tmp[1];
+            xout[i + 2] = tmp[2];
+            xout[i + 3] = tmp[3];
+        }
     }
 
     for (; i < d; i++) {
@@ -382,9 +415,11 @@ void matmul_q4_g4_altivec(float *xout, const int8_t *xq, const float *xs,
             const int8_t *xb = xq + (size_t)b * G4LM_BLOCK_SIZE;
             __vector signed char x_lo = vec_ld(0, xb);
             __vector signed char x_hi = vec_ld(16, xb);
-            int32_t isum = altivec_q4_block_dot(rq + (size_t)b * 16, x_lo, x_hi,
-                                                v_mask, v_shift4, v_zero);
-            isum -= 8 * x_sum_block[b];
+            __vector signed int sv = altivec_q4_block_sumv(rq + (size_t)b * 16, x_lo, x_hi,
+                                                           v_mask, v_shift4, v_zero);
+            int32_t tmp[4] __attribute__((aligned(16)));
+            vec_st(sv, 0, tmp);
+            int32_t isum = tmp[3] - 8 * x_sum_block[b];
             acc += (float)isum * (READ_BEF32(rs + (size_t)b * 4) * xs[b]);
         }
         xout[i] = acc;
@@ -394,7 +429,21 @@ void matmul_q4_g4_altivec(float *xout, const int8_t *xq, const float *xs,
 }
 
 /* Dot product of one 32-element Q8_0 block (signed int8 x signed int8 -> int32).
- * Unpacks int8 -> int16 (vec_unpackh/vec_unpackl) and uses vmsumshm (vec_msum). */
+ * Returns vec_sums result with the 32-element int32 sum in lane 3. */
+static inline __vector signed int altivec_q8_block_sumv(
+    const int8_t *wptr, __vector signed short x0h, __vector signed short x0l,
+    __vector signed short x1h, __vector signed short x1l,
+    __vector signed int v_zero) {
+    __vector signed char w0 = vec_ld(0, wptr);
+    __vector signed char w1 = vec_ld(16, wptr);
+    __vector signed int sum_v = vec_msum(vec_unpackh(w0), x0h, v_zero);
+    sum_v = vec_msum(vec_unpackl(w0), x0l, sum_v);
+    sum_v = vec_msum(vec_unpackh(w1), x1h, sum_v);
+    sum_v = vec_msum(vec_unpackl(w1), x1l, sum_v);
+    return vec_sums(sum_v, v_zero);
+}
+
+/* 4-row unrolled Q8_0 matmul keeping all block accumulation in AltiVec registers. */
 void matmul_q8_0_altivec(float *xout, const int8_t *xq, const float *xs,
                          const uint8_t *w, int n, int d) {
     int n_blocks = n / G4LM_BLOCK_SIZE;
@@ -404,34 +453,89 @@ void matmul_q8_0_altivec(float *xout, const int8_t *xq, const float *xs,
     size_t row_bytes = scales_padded + (size_t)n;
 
     uint32_t row_qwords = (uint32_t)(row_bytes / 16);
-    uint32_t ctrl = altivec_dst_control(row_qwords < 32 ? row_qwords : 0u,
-                                        (uint32_t)(d < 256 ? d : 0),
-                                        (uint32_t)(row_bytes <= 65535 ? row_bytes : 0));
-    vec_dst(w, (int)ctrl, 0);
+    uint32_t dst_bsize = row_qwords < 32 ? row_qwords : 0u;
+    uint32_t dst_stride = row_bytes <= 65535 ? (uint32_t)row_bytes : 0u;
 
     const __vector signed int v_zero = vec_splat_s32(0);
+    const __vector float v_zero_f = (__vector float){0.0f, 0.0f, 0.0f, 0.0f};
 
-    for (int i = 0; i < d; i++) {
+    int i = 0;
+    for (; i + 4 <= d; i += 4) {
+        if ((i & 255) == 0) {
+            int rem = d - i;
+            uint32_t ctrl = altivec_dst_control(dst_bsize, (uint32_t)(rem < 256 ? rem : 0), dst_stride);
+            vec_dst(w + (size_t)i * row_bytes, (int)ctrl, 0);
+        }
+
+        const uint8_t *s0 = w + (size_t)(i + 0) * row_bytes;
+        const uint8_t *s1 = w + (size_t)(i + 1) * row_bytes;
+        const uint8_t *s2 = w + (size_t)(i + 2) * row_bytes;
+        const uint8_t *s3 = w + (size_t)(i + 3) * row_bytes;
+        const int8_t *q0 = (const int8_t *)(s0 + scales_padded);
+        const int8_t *q1 = (const int8_t *)(s1 + scales_padded);
+        const int8_t *q2 = (const int8_t *)(s2 + scales_padded);
+        const int8_t *q3 = (const int8_t *)(s3 + scales_padded);
+
+        __vector float v_acc = v_zero_f;
+
+        for (int b = 0; b < n_blocks; b++) {
+            const int8_t *xptr = xq + (size_t)b * G4LM_BLOCK_SIZE;
+            __vector signed char x0 = vec_ld(0, xptr);
+            __vector signed char x1 = vec_ld(16, xptr);
+            __vector signed short x0h = vec_unpackh(x0);
+            __vector signed short x0l = vec_unpackl(x0);
+            __vector signed short x1h = vec_unpackh(x1);
+            __vector signed short x1l = vec_unpackl(x1);
+
+            size_t qoff = (size_t)b * G4LM_BLOCK_SIZE;
+            size_t soff = (size_t)b * 4;
+
+            __vector signed int r0 = altivec_q8_block_sumv(q0 + qoff, x0h, x0l, x1h, x1l, v_zero);
+            __vector signed int r1 = altivec_q8_block_sumv(q1 + qoff, x0h, x0l, x1h, x1l, v_zero);
+            __vector signed int r2 = altivec_q8_block_sumv(q2 + qoff, x0h, x0l, x1h, x1l, v_zero);
+            __vector signed int r3 = altivec_q8_block_sumv(q3 + qoff, x0h, x0l, x1h, x1l, v_zero);
+
+            __vector signed int v_dots = altivec_pack_lane3_s32(r0, r1, r2, r3);
+            __vector float v_f = vec_ctf(v_dots, 0);
+
+            float x_s = xs[b];
+            __vector float v_scales = (__vector float){
+                READ_BEF32(s0 + soff) * x_s,
+                READ_BEF32(s1 + soff) * x_s,
+                READ_BEF32(s2 + soff) * x_s,
+                READ_BEF32(s3 + soff) * x_s
+            };
+            v_acc = vec_madd(v_f, v_scales, v_acc);
+        }
+
+        if ((((uintptr_t)(xout + i)) & 15u) == 0u) {
+            vec_st(v_acc, 0, xout + i);
+        } else {
+            float tmp[4] __attribute__((aligned(16)));
+            vec_st(v_acc, 0, tmp);
+            xout[i + 0] = tmp[0];
+            xout[i + 1] = tmp[1];
+            xout[i + 2] = tmp[2];
+            xout[i + 3] = tmp[3];
+        }
+    }
+
+    for (; i < d; i++) {
         const uint8_t *rs = w + (size_t)i * row_bytes;
         const int8_t *rq = (const int8_t *)(rs + scales_padded);
         float acc = 0.0f;
 
         for (int b = 0; b < n_blocks; b++) {
-            const int8_t *wptr = rq + (size_t)b * G4LM_BLOCK_SIZE;
             const int8_t *xptr = xq + (size_t)b * G4LM_BLOCK_SIZE;
-
-            __vector signed char w0 = vec_ld(0, wptr);
             __vector signed char x0 = vec_ld(0, xptr);
-            __vector signed char w1 = vec_ld(16, wptr);
             __vector signed char x1 = vec_ld(16, xptr);
-
-            __vector signed int sum_v = vec_msum(vec_unpackh(w0), vec_unpackh(x0), v_zero);
-            sum_v = vec_msum(vec_unpackl(w0), vec_unpackl(x0), sum_v);
-            sum_v = vec_msum(vec_unpackh(w1), vec_unpackh(x1), sum_v);
-            sum_v = vec_msum(vec_unpackl(w1), vec_unpackl(x1), sum_v);
-
-            int32_t isum = altivec_hsum_s32(sum_v);
-            acc += (float)isum * (READ_BEF32(rs + (size_t)b * 4) * xs[b]);
+            __vector signed int sv = altivec_q8_block_sumv(
+                rq + (size_t)b * G4LM_BLOCK_SIZE,
+                vec_unpackh(x0), vec_unpackl(x0),
+                vec_unpackh(x1), vec_unpackl(x1), v_zero);
+            int32_t tmp[4] __attribute__((aligned(16)));
+            vec_st(sv, 0, tmp);
+            acc += (float)tmp[3] * (READ_BEF32(rs + (size_t)b * 4) * xs[b]);
         }
         xout[i] = acc;
     }

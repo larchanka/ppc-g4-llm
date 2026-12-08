@@ -3,6 +3,8 @@
 Формат записи: `[YYYY-MM-DD] [Компонент] Описание изменения и причина`.
 
 ## [Unreleased]
+* `[2026-12-08] [Engine/AltiVec]` Оптимизированы `matmul_q4_g4_altivec` и `matmul_q8_0_altivec`: убраны AltiVec→stack→GPR→FPU задержки во внутреннем цикле (аккумуляция через `vec_sums` + `vec_perm` + `vec_ctf` + `vec_madd`), добавлена 4-строчная развёртка `matmul_q8_0_altivec` и перезапуск `vec_dst` каждые 256 строк.
+* `[2026-12-08] [Exporter/Engine]` Добавлен флаг `--embed-q4` (`FLAG_EMBED_Q4 = 1 << 3`) для квантования `token_embedding_table` в `Q4_G4` (уменьшает размер `Qwen3-0.6B` с 432.6 MB до 358.4 MB и ускоряет tied `lm_head`).
 * `[2026-12-08] [Exporter/Engine]` Добавлена поддержка **Qwen3** (`arch_type=3`, явный `head_dim` в заголовке `G4LMHeader`, `FLAG_HAS_QK_NORM` / `q_norm` + `k_norm` перед RoPE, `q_dim != dim`). Экспортирована `Qwen/Qwen3-0.6B` (`build/qwen3-0.6b.g4lm`, 432.63 MB) и подтверждено точное совпадение greedy-декодирования с PyTorch (`PASS: exact greedy parity (21 tokens)`).
 * `[2026-12-08] [Engine/Leopard]` Добавлен 32-байтный выровненный аллокатор-фолбэк (`G4LM_NO_POSIX_MEMALIGN`) для Mac OS X 10.5 Leopard (где отсутствует `posix_memalign`).
 * Инициализация проектной документации (`idea.md`, `arch.md`, `instructions.md`, `changes.md`, `AGENTS.md`).

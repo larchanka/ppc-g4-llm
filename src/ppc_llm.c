@@ -113,6 +113,7 @@ static int parse_g4lm_header(const uint8_t *buf, size_t size, G4LMHeader *hdr) {
 #define G4LM_FLAG_HAS_QKV_BIAS    (1u << 0)
 #define G4LM_FLAG_TIED_EMBEDDINGS (1u << 1)
 #define G4LM_FLAG_HAS_QK_NORM     (1u << 2)
+#define G4LM_FLAG_EMBED_Q4        (1u << 3)
 
 static inline size_t align_up_size(size_t value, size_t alignment) {
     size_t rem = value % alignment;
@@ -354,9 +355,12 @@ int g4lm_load(G4LMModel *m, const char *path) {
         return -1;
     }
 
+    size_t embed_row_bytes = (h->flags & G4LM_FLAG_EMBED_Q4)
+        ? q4_g4_row_bytes((int)h->dim)
+        : q8_0_row_bytes((int)h->dim);
     m->token_embedding_table = mmap_take_tensor(
         m->mmap_base, m->mmap_size, &offset,
-        (size_t)h->vocab_size * q8_0_row_bytes((int)h->dim));
+        (size_t)h->vocab_size * embed_row_bytes);
     if (!m->token_embedding_table) {
         g4lm_free(m);
         return -1;
@@ -713,12 +717,35 @@ static void swiglu_ffn_layer(const G4LMHeader *h, const LayerWeights *lw, RunSta
     for (int i = 0; i < dim; i++) s->x[i] += s->xb[i];
 }
 
+static void dequantize_q4_g4_row(float *out, const uint8_t *w, int row, int dim) {
+    int n_blocks = dim / G4LM_BLOCK_SIZE;
+    size_t scales_padded = soa_scales_padded(dim);
+    size_t row_bytes = scales_padded + (size_t)n_blocks * 16;
+    const uint8_t *rs = w + (size_t)row * row_bytes;
+    const uint8_t *rq = rs + scales_padded;
+    for (int b = 0; b < n_blocks; b++) {
+        float s = READ_BEF32(rs + (size_t)b * 4);
+        const uint8_t *qb = rq + (size_t)b * 16;
+        float *ob = out + (size_t)b * G4LM_BLOCK_SIZE;
+        for (int j = 0; j < 16; j++) {
+            uint8_t byte = qb[j];
+            ob[j]      = (float)((int)(byte & 0x0Fu) - 8) * s;
+            ob[j + 16] = (float)((int)(byte >> 4)    - 8) * s;
+        }
+    }
+}
+
 float *transformer_forward(const G4LMModel *m, RunState *s, int token, int pos) {
     const G4LMHeader *h = &m->header;
     int dim = (int)h->dim;
     int vocab_size = (int)h->vocab_size;
+    int embed_q4 = (h->flags & G4LM_FLAG_EMBED_Q4) != 0;
 
-    dequantize_q8_0_row(s->x, m->token_embedding_table, token, dim);
+    if (embed_q4) {
+        dequantize_q4_g4_row(s->x, m->token_embedding_table, token, dim);
+    } else {
+        dequantize_q8_0_row(s->x, m->token_embedding_table, token, dim);
+    }
 
     for (uint32_t l = 0; l < h->n_layers; l++) {
         gqa_attention_layer(h, &m->layers[l], s, (int)l, pos);
@@ -730,6 +757,9 @@ float *transformer_forward(const G4LMModel *m, RunState *s, int token, int pos) 
     if (m->wcls) {
         matmul_q4_g4(s->logits, s->xq, s->x_scales, s->x_sum_blk,
                      m->wcls, dim, vocab_size);
+    } else if (embed_q4) {
+        matmul_q4_g4(s->logits, s->xq, s->x_scales, s->x_sum_blk,
+                     m->token_embedding_table, dim, vocab_size);
     } else {
         matmul_q8_0(s->logits, s->xq, s->x_scales,
                     m->token_embedding_table, dim, vocab_size);

@@ -15,6 +15,7 @@ HEADER_SIZE = struct.calcsize(HEADER_FMT)
 FLAG_HAS_QKV_BIAS = 1 << 0
 FLAG_TIED_EMBEDDINGS = 1 << 1
 FLAG_HAS_QK_NORM = 1 << 2
+FLAG_EMBED_Q4 = 1 << 3
 
 BLOCK_SIZE = 32
 ROW_ALIGN = 16
@@ -336,10 +337,12 @@ def export_state_dict(cfg: dict, state_dict: dict, out_path: str, tokenizer_byte
     has_qkv_bias = "model.layers.0.self_attn.q_proj.bias" in state_dict
     has_qk_norm = "model.layers.0.self_attn.q_norm.weight" in state_dict
     tied = bool(cfg.get("tie_word_embeddings", True)) or ("lm_head.weight" not in state_dict)
+    embed_q4 = bool(cfg.get("embed_q4", False))
     flags = (
         (FLAG_HAS_QKV_BIAS if has_qkv_bias else 0)
         | (FLAG_TIED_EMBEDDINGS if tied else 0)
         | (FLAG_HAS_QK_NORM if has_qk_norm else 0)
+        | (FLAG_EMBED_Q4 if embed_q4 else 0)
     )
     head_dim = int(cfg.get("head_dim") or (dim // int(cfg["n_heads"])))
 
@@ -365,7 +368,7 @@ def export_state_dict(cfg: dict, state_dict: dict, out_path: str, tokenizer_byte
         _write_aligned(fp, tok_payload)
 
         embed = pad_to_multiple(_to_f32_np(state_dict["model.embed_tokens.weight"]), axis=1)
-        _write_aligned(fp, quantize_q8_0(embed))
+        _write_aligned(fp, quantize_q4_g4(embed) if embed_q4 else quantize_q8_0(embed))
 
         for layer_idx in range(header_cfg["n_layers"]):
             _export_layer(fp, state_dict, layer_idx, has_qkv_bias, has_qk_norm)
@@ -390,6 +393,7 @@ def _expected_tensor_layout(header: dict, tok_section_bytes: int) -> tuple[list,
     qkv_dim = q_dim + 2 * kv_dim
     has_bias = bool(header["flags"] & FLAG_HAS_QKV_BIAS)
     has_qk_norm = bool(header["flags"] & FLAG_HAS_QK_NORM)
+    embed_q4 = bool(header["flags"] & FLAG_EMBED_Q4)
     tied = bool(header["flags"] & FLAG_TIED_EMBEDDINGS)
 
     entries = []
@@ -402,7 +406,12 @@ def _expected_tensor_layout(header: dict, tok_section_bytes: int) -> tuple[list,
         offset = align_up(offset + nbytes, TENSOR_ALIGN)
 
     add("tokenizer", tok_section_bytes)
-    add("token_embedding_table", q8_0_tensor_bytes(header["vocab_size"], dim))
+    embed_bytes = (
+        q4_g4_tensor_bytes(header["vocab_size"], dim)
+        if embed_q4
+        else q8_0_tensor_bytes(header["vocab_size"], dim)
+    )
+    add("token_embedding_table", embed_bytes)
     for i in range(header["n_layers"]):
         add(f"layer{i}.rms_att_weight", dim * 4)
         add(f"layer{i}.wqkv", q4_g4_tensor_bytes(qkv_dim, dim))
@@ -446,7 +455,7 @@ def verify_g4lm(path: str) -> dict:
     }
 
 
-def export_hf_model(model_id: str, out_path: str, seq_len: int = 1024) -> dict:
+def export_hf_model(model_id: str, out_path: str, seq_len: int = 1024, embed_q4: bool = False) -> dict:
     """Download/load a HuggingFace causal LM and export it to .g4lm."""
     import torch
     from transformers import AutoConfig, AutoModelForCausalLM
@@ -476,6 +485,7 @@ def export_hf_model(model_id: str, out_path: str, seq_len: int = 1024) -> dict:
         "rope_theta": float(rope_theta),
         "rms_norm_eps": float(getattr(hf_cfg, "rms_norm_eps", 1e-5)),
         "tie_word_embeddings": bool(getattr(hf_cfg, "tie_word_embeddings", True)),
+        "embed_q4": embed_q4,
     }
     tok_bytes = extract_hf_tokenizer(model_id, hf_cfg.vocab_size)
     return export_state_dict(cfg, sd, out_path, tokenizer_bytes=tok_bytes)
@@ -486,13 +496,14 @@ def main() -> None:
     parser.add_argument("--model", help="HuggingFace model ID or local path")
     parser.add_argument("--out", help="Output .g4lm file path")
     parser.add_argument("--seq-len", type=int, default=1024, help="Max sequence length")
+    parser.add_argument("--embed-q4", action="store_true", help="Quantize token embeddings to Q4_G4 (smaller RAM & faster tied lm_head)")
     parser.add_argument("--verify", action="store_true", help="Verify output .g4lm file")
     args = parser.parse_args()
 
     if args.model:
         if not args.out:
             parser.error("--out is required when --model is specified")
-        header = export_hf_model(args.model, args.out, seq_len=args.seq_len)
+        header = export_hf_model(args.model, args.out, seq_len=args.seq_len, embed_q4=args.embed_q4)
         size_mb = os.path.getsize(args.out) / (1024 * 1024)
         print(f"Exported {args.model} -> {args.out} ({size_mb:.2f} MB)")
         print(f"Header: dim={header['dim']} hidden_dim={header['hidden_dim']} layers={header['n_layers']} flags={header['flags']}")
