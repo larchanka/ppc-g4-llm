@@ -3,6 +3,8 @@
 Формат записи: `[YYYY-MM-DD] [Компонент] Описание изменения и причина`.
 
 ## [Unreleased]
+* `[2026-12-08] [Exporter/Engine]` Добавлена поддержка **Qwen3** (`arch_type=3`, явный `head_dim` в заголовке `G4LMHeader`, `FLAG_HAS_QK_NORM` / `q_norm` + `k_norm` перед RoPE, `q_dim != dim`). Экспортирована `Qwen/Qwen3-0.6B` (`build/qwen3-0.6b.g4lm`, 432.63 MB) и подтверждено точное совпадение greedy-декодирования с PyTorch (`PASS: exact greedy parity (21 tokens)`).
+* `[2026-12-08] [Engine/Leopard]` Добавлен 32-байтный выровненный аллокатор-фолбэк (`G4LM_NO_POSIX_MEMALIGN`) для Mac OS X 10.5 Leopard (где отсутствует `posix_memalign`).
 * Инициализация проектной документации (`idea.md`, `arch.md`, `instructions.md`, `changes.md`, `AGENTS.md`).
 * Зафиксирована целевая архитектура: PowerPC G4 (MPC7447/7447A, Mac OS X 10.5 Leopard, Big-Endian, 32-байтная кэш-линия).
 * Принято решение использовать квантование `Q4_G4` (блок 32 веса, SoA-раскладка scales и nibbles) вместо `int8` для снижения нагрузки на 133 МГц шину памяти iBook G4.

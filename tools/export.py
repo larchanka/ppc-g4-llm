@@ -9,11 +9,12 @@ import numpy as np
 
 G4LM_MAGIC = b"G4LM"
 G4LM_VERSION = 1
-HEADER_FMT = ">4s9I2fI12x"
+HEADER_FMT = ">4s9I2f2I8x"
 HEADER_SIZE = struct.calcsize(HEADER_FMT)
 
 FLAG_HAS_QKV_BIAS = 1 << 0
 FLAG_TIED_EMBEDDINGS = 1 << 1
+FLAG_HAS_QK_NORM = 1 << 2
 
 BLOCK_SIZE = 32
 ROW_ALIGN = 16
@@ -37,6 +38,7 @@ def pack_header(cfg: dict) -> bytes:
         float(cfg["rope_theta"]),
         float(cfg["rms_norm_eps"]),
         int(cfg["flags"]),
+        int(cfg.get("head_dim", 0)),
     )
 
 
@@ -61,6 +63,7 @@ def unpack_header(data: bytes) -> dict:
         "rope_theta": fields[10],
         "rms_norm_eps": fields[11],
         "flags": fields[12],
+        "head_dim": fields[13],
     }
 
 
@@ -290,7 +293,7 @@ def _write_f32_be(fp, arr: np.ndarray) -> int:
     return _write_aligned(fp, np.ascontiguousarray(arr, dtype=">f4").tobytes())
 
 
-def _export_layer(fp, sd: dict, layer_idx: int, has_qkv_bias: bool) -> None:
+def _export_layer(fp, sd: dict, layer_idx: int, has_qkv_bias: bool, has_qk_norm: bool) -> None:
     p = f"model.layers.{layer_idx}"
     rms_att = pad_to_multiple(_to_f32_np(sd[f"{p}.input_layernorm.weight"]), axis=0)
     _write_f32_be(fp, rms_att)
@@ -306,6 +309,10 @@ def _export_layer(fp, sd: dict, layer_idx: int, has_qkv_bias: bool) -> None:
         bk = _to_f32_np(sd[f"{p}.self_attn.k_proj.bias"])
         bv = _to_f32_np(sd[f"{p}.self_attn.v_proj.bias"])
         _write_f32_be(fp, np.concatenate([bq, bk, bv], axis=0))
+
+    if has_qk_norm:
+        _write_f32_be(fp, _to_f32_np(sd[f"{p}.self_attn.q_norm.weight"]))
+        _write_f32_be(fp, _to_f32_np(sd[f"{p}.self_attn.k_norm.weight"]))
 
     wo = pad_to_multiple(_to_f32_np(sd[f"{p}.self_attn.o_proj.weight"]), axis=1)
     _write_aligned(fp, quantize_q4_g4(wo))
@@ -327,11 +334,17 @@ def export_state_dict(cfg: dict, state_dict: dict, out_path: str, tokenizer_byte
     if dim % BLOCK_SIZE != 0:
         raise ValueError(f"Model dim ({dim}) must be a multiple of {BLOCK_SIZE}")
     has_qkv_bias = "model.layers.0.self_attn.q_proj.bias" in state_dict
+    has_qk_norm = "model.layers.0.self_attn.q_norm.weight" in state_dict
     tied = bool(cfg.get("tie_word_embeddings", True)) or ("lm_head.weight" not in state_dict)
-    flags = (FLAG_HAS_QKV_BIAS if has_qkv_bias else 0) | (FLAG_TIED_EMBEDDINGS if tied else 0)
+    flags = (
+        (FLAG_HAS_QKV_BIAS if has_qkv_bias else 0)
+        | (FLAG_TIED_EMBEDDINGS if tied else 0)
+        | (FLAG_HAS_QK_NORM if has_qk_norm else 0)
+    )
+    head_dim = int(cfg.get("head_dim") or (dim // int(cfg["n_heads"])))
 
     header_cfg = {
-        "arch_type": cfg.get("arch_type", 2 if has_qkv_bias else 1),
+        "arch_type": cfg.get("arch_type", 3 if has_qk_norm else (2 if has_qkv_bias else 1)),
         "dim": dim,
         "hidden_dim": align_up(int(cfg["hidden_dim"]), BLOCK_SIZE),
         "n_layers": int(cfg["n_layers"]),
@@ -342,6 +355,7 @@ def export_state_dict(cfg: dict, state_dict: dict, out_path: str, tokenizer_byte
         "rope_theta": float(cfg["rope_theta"]),
         "rms_norm_eps": float(cfg["rms_norm_eps"]),
         "flags": flags,
+        "head_dim": head_dim,
     }
 
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
@@ -354,7 +368,7 @@ def export_state_dict(cfg: dict, state_dict: dict, out_path: str, tokenizer_byte
         _write_aligned(fp, quantize_q8_0(embed))
 
         for layer_idx in range(header_cfg["n_layers"]):
-            _export_layer(fp, state_dict, layer_idx, has_qkv_bias)
+            _export_layer(fp, state_dict, layer_idx, has_qkv_bias, has_qk_norm)
 
         rms_final = pad_to_multiple(_to_f32_np(state_dict["model.norm.weight"]), axis=0)
         _write_f32_be(fp, rms_final)
@@ -370,9 +384,12 @@ def _expected_tensor_layout(header: dict, tok_section_bytes: int) -> tuple[list,
     """Compute expected (name, offset, size) entries for every section/tensor."""
     dim = header["dim"]
     hidden_dim = header["hidden_dim"]
-    kv_dim = (dim // header["n_heads"]) * header["n_kv_heads"]
-    qkv_dim = dim + 2 * kv_dim
+    head_dim = header.get("head_dim") or (dim // header["n_heads"])
+    q_dim = head_dim * header["n_heads"]
+    kv_dim = head_dim * header["n_kv_heads"]
+    qkv_dim = q_dim + 2 * kv_dim
     has_bias = bool(header["flags"] & FLAG_HAS_QKV_BIAS)
+    has_qk_norm = bool(header["flags"] & FLAG_HAS_QK_NORM)
     tied = bool(header["flags"] & FLAG_TIED_EMBEDDINGS)
 
     entries = []
@@ -391,7 +408,10 @@ def _expected_tensor_layout(header: dict, tok_section_bytes: int) -> tuple[list,
         add(f"layer{i}.wqkv", q4_g4_tensor_bytes(qkv_dim, dim))
         if has_bias:
             add(f"layer{i}.bqkv", qkv_dim * 4)
-        add(f"layer{i}.wo", q4_g4_tensor_bytes(dim, dim))
+        if has_qk_norm:
+            add(f"layer{i}.q_norm", head_dim * 4)
+            add(f"layer{i}.k_norm", head_dim * 4)
+        add(f"layer{i}.wo", q4_g4_tensor_bytes(dim, q_dim))
         add(f"layer{i}.rms_ffn_weight", dim * 4)
         add(f"layer{i}.w_gate_up", q4_g4_tensor_bytes(2 * hidden_dim, dim))
         add(f"layer{i}.w_down", q4_g4_tensor_bytes(dim, hidden_dim))
@@ -441,13 +461,16 @@ def export_hf_model(model_id: str, out_path: str, seq_len: int = 1024) -> dict:
     if rope_theta is None:
         rope_theta = 10000.0
 
+    model_type = getattr(hf_cfg, "model_type", "")
+    arch_type = 3 if model_type == "qwen3" else (2 if model_type == "qwen2" else 1)
     cfg = {
-        "arch_type": 2 if getattr(hf_cfg, "model_type", "") == "qwen2" else 1,
+        "arch_type": arch_type,
         "dim": hf_cfg.hidden_size,
         "hidden_dim": hf_cfg.intermediate_size,
         "n_layers": hf_cfg.num_hidden_layers,
         "n_heads": hf_cfg.num_attention_heads,
         "n_kv_heads": getattr(hf_cfg, "num_key_value_heads", hf_cfg.num_attention_heads),
+        "head_dim": getattr(hf_cfg, "head_dim", hf_cfg.hidden_size // hf_cfg.num_attention_heads),
         "vocab_size": hf_cfg.vocab_size,
         "seq_len": min(seq_len, getattr(hf_cfg, "max_position_embeddings", seq_len)),
         "rope_theta": float(rope_theta),

@@ -74,7 +74,12 @@ typedef struct {
     float rope_theta;
     float rms_norm_eps;
     uint32_t flags;
+    uint32_t head_dim; /* 0 in legacy files => dim / n_heads */
 } G4LMHeader;
+
+static inline uint32_t g4lm_head_dim(const G4LMHeader *h) {
+    return h->head_dim ? h->head_dim : (h->dim / h->n_heads);
+}
 
 static int parse_g4lm_header(const uint8_t *buf, size_t size, G4LMHeader *hdr) {
     if (size < G4LM_HEADER_SIZE) return -1;
@@ -91,6 +96,7 @@ static int parse_g4lm_header(const uint8_t *buf, size_t size, G4LMHeader *hdr) {
     hdr->rope_theta   = READ_BEF32(buf + 40);
     hdr->rms_norm_eps = READ_BEF32(buf + 44);
     hdr->flags        = READ_BE32(buf + 48);
+    hdr->head_dim     = READ_BE32(buf + 52);
     return (hdr->version == 1) ? 0 : -1;
 }
 
@@ -106,6 +112,7 @@ static int parse_g4lm_header(const uint8_t *buf, size_t size, G4LMHeader *hdr) {
 
 #define G4LM_FLAG_HAS_QKV_BIAS    (1u << 0)
 #define G4LM_FLAG_TIED_EMBEDDINGS (1u << 1)
+#define G4LM_FLAG_HAS_QK_NORM     (1u << 2)
 
 static inline size_t align_up_size(size_t value, size_t alignment) {
     size_t rem = value % alignment;
@@ -183,9 +190,11 @@ static const float *load_f32_vec(const uint8_t *be_ptr, size_t count, float **ow
 
 typedef struct {
     const float *rms_att_weight;   /* [dim] */
-    const uint8_t *wqkv;           /* Q4_G4 [dim + 2 * kv_dim, dim] */
-    const float *bqkv;             /* [dim + 2 * kv_dim] or NULL */
-    const uint8_t *wo;             /* Q4_G4 [dim, dim] */
+    const uint8_t *wqkv;           /* Q4_G4 [q_dim + 2 * kv_dim, dim] */
+    const float *bqkv;             /* [q_dim + 2 * kv_dim] or NULL */
+    const float *q_norm;           /* [head_dim] or NULL (Qwen3 QK-Norm) */
+    const float *k_norm;           /* [head_dim] or NULL (Qwen3 QK-Norm) */
+    const uint8_t *wo;             /* Q4_G4 [dim, q_dim] */
     const float *rms_ffn_weight;   /* [dim] */
     const uint8_t *w_gate_up;      /* Q4_G4 [2 * hidden_dim, dim] */
     const uint8_t *w_down;         /* Q4_G4 [dim, hidden_dim] */
@@ -193,6 +202,8 @@ typedef struct {
     /* Owned native float32 copies on Little-Endian hosts (NULL on PowerPC G4). */
     float *rms_att_owned;
     float *bqkv_owned;
+    float *q_norm_owned;
+    float *k_norm_owned;
     float *rms_ffn_owned;
 } LayerWeights;
 
@@ -225,6 +236,8 @@ void g4lm_free(G4LMModel *m) {
         for (uint32_t l = 0; l < m->header.n_layers; l++) {
             free_aligned32(m->layers[l].rms_att_owned);
             free_aligned32(m->layers[l].bqkv_owned);
+            free_aligned32(m->layers[l].q_norm_owned);
+            free_aligned32(m->layers[l].k_norm_owned);
             free_aligned32(m->layers[l].rms_ffn_owned);
         }
         free(m->layers);
@@ -241,8 +254,11 @@ static int g4lm_validate_header(const G4LMHeader *h) {
     if (h->dim == 0 || (h->dim % G4LM_BLOCK_SIZE) != 0) return -1;
     if (h->hidden_dim == 0 || (h->hidden_dim % G4LM_BLOCK_SIZE) != 0) return -1;
     if (h->n_heads == 0 || h->n_kv_heads == 0) return -1;
-    if ((h->dim % h->n_heads) != 0 || (h->n_heads % h->n_kv_heads) != 0) return -1;
-    if (((h->dim / h->n_heads) % 2) != 0) return -1;
+    if ((h->n_heads % h->n_kv_heads) != 0) return -1;
+    if (h->head_dim == 0 && (h->dim % h->n_heads) != 0) return -1;
+    uint32_t head_dim = g4lm_head_dim(h);
+    uint32_t q_dim = head_dim * h->n_heads;
+    if (head_dim == 0 || (head_dim % 2) != 0 || (q_dim % G4LM_BLOCK_SIZE) != 0) return -1;
     if (h->vocab_size == 0 || h->seq_len == 0) return -1;
     return 0;
 }
@@ -251,9 +267,12 @@ static int g4lm_map_layer(G4LMModel *m, uint32_t l, size_t *offset) {
     const G4LMHeader *h = &m->header;
     int dim = (int)h->dim;
     int hidden_dim = (int)h->hidden_dim;
-    int kv_dim = (dim / (int)h->n_heads) * (int)h->n_kv_heads;
-    int qkv_dim = dim + 2 * kv_dim;
+    int head_dim = (int)g4lm_head_dim(h);
+    int q_dim = head_dim * (int)h->n_heads;
+    int kv_dim = head_dim * (int)h->n_kv_heads;
+    int qkv_dim = q_dim + 2 * kv_dim;
     int has_bias = (h->flags & G4LM_FLAG_HAS_QKV_BIAS) != 0;
+    int has_qk_norm = (h->flags & G4LM_FLAG_HAS_QK_NORM) != 0;
 
     LayerWeights *lw = &m->layers[l];
     const uint8_t *p = mmap_take_tensor(m->mmap_base, m->mmap_size, offset, (size_t)dim * 4);
@@ -272,8 +291,20 @@ static int g4lm_map_layer(G4LMModel *m, uint32_t l, size_t *offset) {
         if (!lw->bqkv) return -1;
     }
 
+    if (has_qk_norm) {
+        p = mmap_take_tensor(m->mmap_base, m->mmap_size, offset, (size_t)head_dim * 4);
+        if (!p) return -1;
+        lw->q_norm = load_f32_vec(p, (size_t)head_dim, &lw->q_norm_owned);
+        if (!lw->q_norm) return -1;
+
+        p = mmap_take_tensor(m->mmap_base, m->mmap_size, offset, (size_t)head_dim * 4);
+        if (!p) return -1;
+        lw->k_norm = load_f32_vec(p, (size_t)head_dim, &lw->k_norm_owned);
+        if (!lw->k_norm) return -1;
+    }
+
     lw->wo = mmap_take_tensor(m->mmap_base, m->mmap_size, offset,
-                              (size_t)dim * q4_g4_row_bytes(dim));
+                              (size_t)dim * q4_g4_row_bytes(q_dim));
     if (!lw->wo) return -1;
 
     p = mmap_take_tensor(m->mmap_base, m->mmap_size, offset, (size_t)dim * 4);
@@ -441,16 +472,18 @@ int run_state_init(RunState *s, const G4LMHeader *h) {
     memset(s, 0, sizeof(*s));
     size_t dim = h->dim;
     size_t hidden_dim = h->hidden_dim;
-    size_t head_dim = dim / h->n_heads;
+    size_t head_dim = g4lm_head_dim(h);
+    size_t q_dim = head_dim * h->n_heads;
     size_t kv_dim = head_dim * h->n_kv_heads;
-    size_t qkv_dim = dim + 2 * kv_dim;
+    size_t qkv_dim = q_dim + 2 * kv_dim;
     size_t max_dim = dim > hidden_dim ? dim : hidden_dim;
+    if (q_dim > max_dim) max_dim = q_dim;
     size_t max_blocks = max_dim / G4LM_BLOCK_SIZE;
     size_t kv_total = (size_t)h->n_layers * h->seq_len * kv_dim;
     size_t rope_elems = (size_t)h->seq_len * (head_dim / 2);
 
     s->x           = (float *)alloc_aligned32(dim * sizeof(float));
-    s->xb          = (float *)alloc_aligned32(dim * sizeof(float));
+    s->xb          = (float *)alloc_aligned32((q_dim > dim ? q_dim : dim) * sizeof(float));
     s->xb2         = (float *)alloc_aligned32(dim * sizeof(float));
     s->qkv         = (float *)alloc_aligned32(qkv_dim * sizeof(float));
     s->gate_up     = (float *)alloc_aligned32(2 * hidden_dim * sizeof(float));
@@ -600,9 +633,10 @@ static void gqa_attention_layer(const G4LMHeader *h, const LayerWeights *lw,
     int dim = (int)h->dim;
     int n_heads = (int)h->n_heads;
     int n_kv_heads = (int)h->n_kv_heads;
-    int head_dim = dim / n_heads;
+    int head_dim = (int)g4lm_head_dim(h);
+    int q_dim = head_dim * n_heads;
     int kv_dim = head_dim * n_kv_heads;
-    int qkv_dim = dim + 2 * kv_dim;
+    int qkv_dim = q_dim + 2 * kv_dim;
 
     rmsnorm(s->xb, s->x, lw->rms_att_weight, dim, h->rms_norm_eps);
     quantize_row_q8(s->xb, s->xq, s->x_scales, s->x_sum_blk, dim);
@@ -612,8 +646,21 @@ static void gqa_attention_layer(const G4LMHeader *h, const LayerWeights *lw,
     }
 
     float *q = s->qkv;
-    float *k = s->qkv + dim;
-    float *v = s->qkv + dim + kv_dim;
+    float *k = s->qkv + q_dim;
+    float *v = s->qkv + q_dim + kv_dim;
+
+    if (lw->q_norm) {
+        for (int hd = 0; hd < n_heads; hd++) {
+            float *qh = q + (size_t)hd * head_dim;
+            rmsnorm(qh, qh, lw->q_norm, head_dim, h->rms_norm_eps);
+        }
+    }
+    if (lw->k_norm) {
+        for (int kvh = 0; kvh < n_kv_heads; kvh++) {
+            float *kh = k + (size_t)kvh * head_dim;
+            rmsnorm(kh, kh, lw->k_norm, head_dim, h->rms_norm_eps);
+        }
+    }
 
     const float *cos_row = s->rope_cos + (size_t)pos * (size_t)(head_dim / 2);
     const float *sin_row = s->rope_sin + (size_t)pos * (size_t)(head_dim / 2);
@@ -647,8 +694,8 @@ static void gqa_attention_layer(const G4LMHeader *h, const LayerWeights *lw,
         }
     }
 
-    quantize_row_q8(s->xb, s->xq, s->x_scales, s->x_sum_blk, dim);
-    matmul_q4_g4(s->xb2, s->xq, s->x_scales, s->x_sum_blk, lw->wo, dim, dim);
+    quantize_row_q8(s->xb, s->xq, s->x_scales, s->x_sum_blk, q_dim);
+    matmul_q4_g4(s->xb2, s->xq, s->x_scales, s->x_sum_blk, lw->wo, q_dim, dim);
     for (int i = 0; i < dim; i++) s->x[i] += s->xb2[i];
 }
 

@@ -17,7 +17,7 @@
 1. **Заголовок (`G4LMHeader`, 64 байта, выровнен по 32 байта):**
    * `magic[4]`: `"G4LM"`
    * `version`: `uint32_t` (`1`)
-   * `arch_type`: `uint32_t` (`1` = Llama/SmolLM2, `2` = Qwen2.5 с QKV-bias)
+   * `arch_type`: `uint32_t` (`1` = Llama/SmolLM2, `2` = Qwen2.5 с QKV-bias, `3` = Qwen3 с QK-Norm и явным `head_dim`)
    * `dim`: `uint32_t` (размерность эмбеддингов, например `576`)
    * `hidden_dim`: `uint32_t` (размерность FFN, кратна 32)
    * `n_layers`: `uint32_t`
@@ -27,8 +27,9 @@
    * `seq_len`: `uint32_t` (максимальный контекст, по умолчанию `1024` или `2048`)
    * `rope_theta`: `float` (например `10000.0` или `100000.0`)
    * `rms_norm_eps`: `float` (например `1e-5` или `1e-6`)
-   * `flags`: `uint32_t` (бит 0: наличие QKV bias; бит 1: tied embeddings)
-   * `padding[12]`: нули до 64 байт (итого 4 + 9×4 + 2×4 + 4 + 12 = 64 байта).
+   * `flags`: `uint32_t` (бит 0: наличие QKV bias; бит 1: tied embeddings; бит 2: наличие `q_norm`/`k_norm` QK-Norm)
+   * `head_dim`: `uint32_t` (явная размерность головы; `0` в старых файлах означает `dim / n_heads`)
+   * `padding[8]`: нули до 64 байт (итого 4 + 9×4 + 2×4 + 2×4 + 8 = 64 байта).
 2. **Секция токенизатора (выровнена по 32 байта):**
    * Префикс `uint32_t tok_byte_len` (Big-Endian) + `tok_byte_len` байт данных токенизатора, дополненные нулями до границы 32 байт:
      * Заголовок токенизатора (20 байт, Big-Endian `>5I`): `vocab_size`, `n_merges`, `bos_id`, `eos_id`, `n_special`.
@@ -39,9 +40,11 @@
    * `token_embedding_table` (`Q8_0`, SoA по строкам: `float scales[n_blocks]` в Big-Endian с выравниванием до 16 байт + `int8_t qs[dim]`, размер блока 32).
    * Для каждого слоя `l` от `0` до `n_layers - 1`:
      * `rms_att_weight` (`float32[dim]`)
-     * `wqkv` (`Q4_G4`, объединённая матрица `[dim + 2 * kv_dim, dim]`)
-     * `bqkv` (`float32[dim + 2 * kv_dim]`, только если `flags & 1`)
-     * `wo` (`Q4_G4`, `[dim, dim]`)
+     * `wqkv` (`Q4_G4`, объединённая матрица `[q_dim + 2 * kv_dim, dim]`, где `q_dim = n_heads * head_dim`)
+     * `bqkv` (`float32[q_dim + 2 * kv_dim]`, только если `flags & 1`)
+     * `q_norm` (`float32[head_dim]`, только если `flags & 4`)
+     * `k_norm` (`float32[head_dim]`, только если `flags & 4`)
+     * `wo` (`Q4_G4`, `[dim, q_dim]`)
      * `rms_ffn_weight` (`float32[dim]`)
      * `w_gate_up` (`Q4_G4`, объединённая матрица `[2 * hidden_dim, dim]`)
      * `w_down` (`Q4_G4`, `[dim, hidden_dim]`)
