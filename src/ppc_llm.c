@@ -126,14 +126,38 @@ static inline size_t q8_0_row_bytes(int cols) {
     return soa_scales_padded(cols) + (size_t)cols;
 }
 
+#if defined(__APPLE__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) && \
+    __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ < 1060
+#define G4LM_NO_POSIX_MEMALIGN 1
+#endif
+
 void *alloc_aligned32(size_t size) {
     size_t alloc_size = size == 0 ? 32 : align_up_size(size, 32);
+#ifdef G4LM_NO_POSIX_MEMALIGN
+    /* Mac OS X 10.5 Leopard lacks posix_memalign (introduced in 10.6). */
+    void *raw = malloc(alloc_size + 32 + sizeof(void *));
+    if (!raw) return NULL;
+    uintptr_t addr = ((uintptr_t)raw + sizeof(void *) + 31U) & ~(uintptr_t)31U;
+    ((void **)addr)[-1] = raw;
+    memset((void *)addr, 0, alloc_size);
+    return (void *)addr;
+#else
     void *ptr = NULL;
     if (posix_memalign(&ptr, 32, alloc_size) != 0) {
         return NULL;
     }
     memset(ptr, 0, alloc_size);
     return ptr;
+#endif
+}
+
+void free_aligned32(void *ptr) {
+    if (!ptr) return;
+#ifdef G4LM_NO_POSIX_MEMALIGN
+    free(((void **)ptr)[-1]);
+#else
+    free(ptr);
+#endif
 }
 
 /* Convert a Big-Endian float32 vector in mmap to a native 32-byte-aligned float*
@@ -199,13 +223,13 @@ void g4lm_free(G4LMModel *m) {
     if (!m) return;
     if (m->layers) {
         for (uint32_t l = 0; l < m->header.n_layers; l++) {
-            free(m->layers[l].rms_att_owned);
-            free(m->layers[l].bqkv_owned);
-            free(m->layers[l].rms_ffn_owned);
+            free_aligned32(m->layers[l].rms_att_owned);
+            free_aligned32(m->layers[l].bqkv_owned);
+            free_aligned32(m->layers[l].rms_ffn_owned);
         }
         free(m->layers);
     }
-    free(m->rms_final_owned);
+    free_aligned32(m->rms_final_owned);
     tokenizer_free(&m->tokenizer);
     if (m->mmap_base && m->mmap_size > 0) {
         munmap((void *)m->mmap_base, m->mmap_size);
@@ -394,22 +418,22 @@ void rope_precompute(float *cos_table, float *sin_table,
 
 void run_state_free(RunState *s) {
     if (!s) return;
-    free(s->x);
-    free(s->xb);
-    free(s->xb2);
-    free(s->qkv);
-    free(s->gate_up);
-    free(s->hb);
-    free(s->att);
-    free(s->logits);
-    free(s->xq);
-    free(s->x_scales);
-    free(s->x_sum_blk);
-    free(s->key_cache);
-    free(s->value_cache);
-    free(s->rope_cos);
-    free(s->rope_sin);
-    free(s->prob_buf);
+    free_aligned32(s->x);
+    free_aligned32(s->xb);
+    free_aligned32(s->xb2);
+    free_aligned32(s->qkv);
+    free_aligned32(s->gate_up);
+    free_aligned32(s->hb);
+    free_aligned32(s->att);
+    free_aligned32(s->logits);
+    free_aligned32(s->xq);
+    free_aligned32(s->x_scales);
+    free_aligned32(s->x_sum_blk);
+    free_aligned32(s->key_cache);
+    free_aligned32(s->value_cache);
+    free_aligned32(s->rope_cos);
+    free_aligned32(s->rope_sin);
+    free_aligned32(s->prob_buf);
     memset(s, 0, sizeof(*s));
 }
 

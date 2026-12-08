@@ -164,7 +164,7 @@ static void test_alloc_aligned32(void) {
     for (int i = 0; i < 100; i++) {
         assert(bytes[i] == 0);
     }
-    free(p);
+    free_aligned32(p);
     printf("PASS test_alloc_aligned32\n");
 }
 
@@ -203,13 +203,13 @@ static void test_quantize_row_q8(void) {
     }
     assert(abs(x_sum_av[0] - x_sum[0]) <= 2);
     assert(x_sum_av[1] == 0);
-    free(xq_av); free(xs_av); free(x_sum_av);
+    free_aligned32(xq_av); free_aligned32(xs_av); free_aligned32(x_sum_av);
 #endif
 
-    free(x);
-    free(xq);
-    free(xs);
-    free(x_sum);
+    free_aligned32(x);
+    free_aligned32(xq);
+    free_aligned32(xs);
+    free_aligned32(x_sum);
     printf("PASS test_quantize_row_q8\n");
 }
 
@@ -242,7 +242,7 @@ static void test_matmul_q4_g4_zero_point(void) {
         assert_near(out[i], 0.0f, 1e-6f, "q4_g4 zero-point correction");
     }
 
-    free(w); free(x); free(xq); free(xs); free(x_sum); free(out);
+    free_aligned32(w); free_aligned32(x); free_aligned32(xq); free_aligned32(xs); free_aligned32(x_sum); free_aligned32(out);
     printf("PASS test_matmul_q4_g4_zero_point\n");
 }
 
@@ -276,18 +276,18 @@ static void test_matmul_q4_g4_multi_row(void) {
     float *out_dispatch = (float *)alloc_aligned32(d * sizeof(float));
     matmul_q4_g4(out_dispatch, xq, xs, x_sum, w_q4, n, d);
     assert_vec_near(out_dispatch, out_scalar, d, 1e-3f, "matmul_q4_g4 dispatch vs scalar");
-    free(out_dispatch);
+    free_aligned32(out_dispatch);
 
 #if defined(__ALTIVEC__) && defined(PPC_LLM_HAS_ALTIVEC_MATMUL)
     float *out_altivec = (float *)alloc_aligned32(d * sizeof(float));
     matmul_q4_g4_altivec(out_altivec, xq, xs, x_sum, w_q4, n, d);
     assert_vec_near(out_altivec, out_scalar, d, 1e-3f, "matmul_q4_g4 altivec vs scalar");
-    free(out_altivec);
+    free_aligned32(out_altivec);
 #endif
 
-    free(w_f32); free(w_dq); free(w_q4);
-    free(x); free(x_dq); free(xq); free(xs); free(x_sum);
-    free(out_scalar); free(out_ref);
+    free_aligned32(w_f32); free_aligned32(w_dq); free_aligned32(w_q4);
+    free_aligned32(x); free_aligned32(x_dq); free_aligned32(xq); free_aligned32(xs); free_aligned32(x_sum);
+    free_aligned32(out_scalar); free_aligned32(out_ref);
     printf("PASS test_matmul_q4_g4_multi_row\n");
 }
 
@@ -321,18 +321,18 @@ static void test_matmul_q8_0_multi_row(void) {
     float *out_dispatch = (float *)alloc_aligned32(d * sizeof(float));
     matmul_q8_0(out_dispatch, xq, xs, w_q8, n, d);
     assert_vec_near(out_dispatch, out_scalar, d, 1e-3f, "matmul_q8_0 dispatch vs scalar");
-    free(out_dispatch);
+    free_aligned32(out_dispatch);
 
 #if defined(__ALTIVEC__) && defined(PPC_LLM_HAS_ALTIVEC_MATMUL)
     float *out_altivec = (float *)alloc_aligned32(d * sizeof(float));
     matmul_q8_0_altivec(out_altivec, xq, xs, w_q8, n, d);
     assert_vec_near(out_altivec, out_scalar, d, 1e-3f, "matmul_q8_0 altivec vs scalar");
-    free(out_altivec);
+    free_aligned32(out_altivec);
 #endif
 
-    free(w_f32); free(w_dq); free(w_q8);
-    free(x); free(x_dq); free(xq); free(xs); free(x_sum);
-    free(out_scalar); free(out_ref);
+    free_aligned32(w_f32); free_aligned32(w_dq); free_aligned32(w_q8);
+    free_aligned32(x); free_aligned32(x_dq); free_aligned32(xq); free_aligned32(xs); free_aligned32(x_sum);
+    free_aligned32(out_scalar); free_aligned32(out_ref);
     printf("PASS test_matmul_q8_0_multi_row\n");
 }
 
@@ -358,13 +358,13 @@ static void test_rmsnorm(void) {
     float *out_dispatch = (float *)alloc_aligned32(n * sizeof(float));
     rmsnorm(out_dispatch, x, w, n, eps);
     assert_vec_near(out_dispatch, out_scalar, n, 1e-3f, "rmsnorm dispatch vs scalar");
-    free(out_dispatch);
+    free_aligned32(out_dispatch);
 
 #if defined(__ALTIVEC__) && defined(PPC_LLM_HAS_ALTIVEC)
     float *out_altivec = (float *)alloc_aligned32(n * sizeof(float));
     rmsnorm_altivec(out_altivec, x, w, n, eps);
     assert_vec_near(out_altivec, out_scalar, n, 1e-3f, "rmsnorm altivec vs scalar");
-    free(out_altivec);
+    free_aligned32(out_altivec);
 #endif
 
     /* All-zero input with eps > 0 must yield zeros without NaN */
@@ -372,7 +372,7 @@ static void test_rmsnorm(void) {
     rmsnorm_scalar(out_scalar, x, w, n, eps);
     for (int i = 0; i < n; i++) assert_near(out_scalar[i], 0.0f, 1e-7f, "rmsnorm zero");
 
-    free(x); free(w); free(out_scalar); free(out_ref);
+    free_aligned32(x); free_aligned32(w); free_aligned32(out_scalar); free_aligned32(out_ref);
     printf("PASS test_rmsnorm\n");
 }
 
@@ -403,7 +403,7 @@ static void test_softmax(void) {
     memcpy(out_dispatch, x, n * sizeof(float));
     softmax(out_dispatch, n);
     assert_vec_near(out_dispatch, out_scalar, n, 1e-3f, "softmax dispatch vs scalar");
-    free(out_dispatch);
+    free_aligned32(out_dispatch);
 
     /* Non-multiple-of-4 length (e.g. attention pos+1 = 13) */
     float *odd_ref = (float *)alloc_aligned32(13 * sizeof(float));
@@ -413,7 +413,7 @@ static void test_softmax(void) {
     softmax_scalar(odd_ref, 13);
     softmax(odd_out, 13);
     assert_vec_near(odd_out, odd_ref, 13, 1e-3f, "softmax odd length");
-    free(odd_ref); free(odd_out);
+    free_aligned32(odd_ref); free_aligned32(odd_out);
 
     float total = 0.0f;
     for (int i = 0; i < n; i++) {
@@ -427,10 +427,10 @@ static void test_softmax(void) {
     memcpy(out_altivec, x, n * sizeof(float));
     softmax_altivec(out_altivec, n);
     assert_vec_near(out_altivec, out_scalar, n, 1e-3f, "softmax altivec vs scalar");
-    free(out_altivec);
+    free_aligned32(out_altivec);
 #endif
 
-    free(x); free(out_scalar); free(out_ref);
+    free_aligned32(x); free_aligned32(out_scalar); free_aligned32(out_ref);
     printf("PASS test_softmax\n");
 }
 
@@ -477,7 +477,7 @@ static void test_rope(void) {
         assert_near((float)norm_after, (float)norm_before, 1e-4f, "rope norm preserved");
     }
 
-    free(cos_tab); free(sin_tab); free(vec); free(orig);
+    free_aligned32(cos_tab); free_aligned32(sin_tab); free_aligned32(vec); free_aligned32(orig);
     printf("PASS test_rope\n");
 }
 
@@ -499,7 +499,7 @@ static void test_silu_mul(void) {
     silu_mul_scalar(out, gate, up, n);
     assert_vec_near(out, ref, n, 1e-5f, "silu_mul_scalar vs double ref");
 
-    free(gate); free(up); free(out); free(ref);
+    free_aligned32(gate); free_aligned32(up); free_aligned32(out); free_aligned32(ref);
     printf("PASS test_silu_mul\n");
 }
 
@@ -568,7 +568,7 @@ static void test_dequantize_q8_0_row(void) {
         assert_vec_near(out, w_dq + (size_t)r * cols, cols, 1e-6f, "dequantize_q8_0_row");
     }
 
-    free(w_f32); free(w_dq); free(w_q8); free(out);
+    free_aligned32(w_f32); free_aligned32(w_dq); free_aligned32(w_q8); free_aligned32(out);
     printf("PASS test_dequantize_q8_0_row\n");
 }
 
@@ -684,8 +684,8 @@ static void test_transformer_forward_synthetic(void) {
     assert(sample_token(logits1, vocab, 0.0f, 0.9f, &rng) == 1);
 
     run_state_free(&state);
-    free(emb_f32); free(emb_q8); free(ones);
-    free(z_wqkv); free(z_wo); free(z_wgu); free(z_wdn);
+    free_aligned32(emb_f32); free_aligned32(emb_q8); free_aligned32(ones);
+    free_aligned32(z_wqkv); free_aligned32(z_wo); free_aligned32(z_wgu); free_aligned32(z_wdn);
     printf("PASS test_transformer_forward_synthetic\n");
 }
 
@@ -765,8 +765,8 @@ static void test_transformer_forward_qkv_bias(void) {
 
     run_state_free(&s_nobias);
     run_state_free(&s_bias);
-    free(emb_f32); free(emb_q8); free(ones);
-    free(wo_f32); free(wo_q4); free(z_wqkv); free(z_wgu); free(z_wdn); free(bqkv);
+    free_aligned32(emb_f32); free_aligned32(emb_q8); free_aligned32(ones);
+    free_aligned32(wo_f32); free_aligned32(wo_q4); free_aligned32(z_wqkv); free_aligned32(z_wgu); free_aligned32(z_wdn); free_aligned32(bqkv);
     printf("PASS test_transformer_forward_qkv_bias\n");
 }
 
