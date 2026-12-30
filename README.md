@@ -61,6 +61,16 @@ make test_g4
 ./build/ppc_llm_g4 build/smollm2-135m.g4lm -n 64 -t 0.0 -p "The capital of France is"
 ```
 
+### Interleaved weights (`--interleave`)
+
+Add `--interleave` to repack the Q4 tensors in RAM at startup, in groups of 4 rows, so that the matmul reads memory sequentially. The `.g4lm` file is not modified. Use it with models exported with `--embed-q4`, otherwise the Q8_0 output layer keeps the original layout.
+
+### Mac OS X 10.4 Tiger (Xcode 2.5, GCC 4.0.1)
+
+```sh
+make g4 G4_CC=gcc G4_CFLAGS="-O3 -std=gnu99 -mcpu=7450 -mtune=7450 -maltivec -mabi=altivec -fno-math-errno"
+```
+
 ## Documentation
 
 - [docs/arch.md](docs/arch.md) — `.g4lm` binary format, `Q4_G4` quantization, and AltiVec pipeline architecture

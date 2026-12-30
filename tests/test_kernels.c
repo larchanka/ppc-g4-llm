@@ -819,14 +819,148 @@ static void test_altivec_dst_control(void) {
     printf("PASS test_altivec_dst_control\n");
 }
 
+static void test_altivec_exp2(void) {
+#if defined(__ALTIVEC__) && defined(PPC_LLM_HAS_ALTIVEC)
+    /* Relative error: an absolute tolerance hides large errors on small values. */
+    float in[4] __attribute__((aligned(16)));
+    float out[4] __attribute__((aligned(16)));
+    double worst = 0.0;
+    for (int i = 0; i <= 126 * 64; i += 4) {
+        for (int k = 0; k < 4; k++) {
+            int s = i + k <= 126 * 64 ? i + k : 126 * 64;
+            in[k] = -(float)s / 64.0f;
+        }
+        vec_st(altivec_exp2_f32(vec_ld(0, in)), 0, out);
+        for (int k = 0; k < 4; k++) {
+            double ref = exp((double)in[k] * 0.69314718055994530942);
+            double err = fabs((double)out[k] / ref - 1.0);
+            if (err > worst) worst = err;
+        }
+    }
+    if (worst > 1e-6) {
+        fprintf(stderr, "FAIL altivec_exp2_f32: max relative error %g\n", worst);
+        exit(1);
+    }
+    printf("PASS test_altivec_exp2 (max relative error %.2g)\n", worst);
+#else
+    printf("SKIP test_altivec_exp2 (AltiVec not enabled)\n");
+#endif
+}
+
+static void test_matmul_q4x4(void) {
+    const int ns[3] = {32, 96, 576};
+    const int d = 12;
+    for (int t = 0; t < 3; t++) {
+        int n = ns[t];
+        size_t bytes = (size_t)d * q4_g4_row_bytes(n);
+        float *w_f32 = (float *)alloc_aligned32((size_t)d * n * sizeof(float));
+        float *w_dq = (float *)alloc_aligned32((size_t)d * n * sizeof(float));
+        uint8_t *w = (uint8_t *)alloc_aligned32(bytes);
+        float *x = (float *)alloc_aligned32(n * sizeof(float));
+        int8_t *xq = (int8_t *)alloc_aligned32(n);
+        float *xs = (float *)alloc_aligned32((n / 32) * sizeof(float));
+        int32_t *xsum = (int32_t *)alloc_aligned32((n / 32) * sizeof(int32_t));
+        float *ref = (float *)alloc_aligned32(d * sizeof(float));
+        float *out = (float *)alloc_aligned32(d * sizeof(float));
+        float *row = (float *)alloc_aligned32(n * sizeof(float));
+        fill_det(w_f32, d * n, 0x2468u + n);
+        fill_det(x, n, 0x1357u + n);
+        pack_q4_g4_matrix(w_f32, w, w_dq, d, n);
+        quantize_row_q8_scalar(x, xq, xs, xsum, n);
+        matmul_q4_g4_scalar(ref, xq, xs, xsum, w, n, d);
+        assert(q4x4_pack_inplace(w, n, 7) == -1);
+        assert(q4x4_pack_inplace(w, n, d) == 0);
+        matmul_q4x4_scalar(out, xq, xs, xsum, w, n, d);
+        assert_vec_near(out, ref, d, 1e-5f, "matmul_q4x4_scalar vs q4_g4");
+        matmul_q4x4(out, xq, xs, xsum, w, n, d);
+        assert_vec_near(out, ref, d, 1e-3f, "matmul_q4x4 dispatch vs q4_g4");
+        for (int i = 0; i < d; i++) {
+            dequantize_q4x4_row(row, w, i, n);
+            assert_vec_near(row, w_dq + (size_t)i * n, n, 1e-6f, "dequantize_q4x4_row");
+        }
+        free_aligned32(w_f32); free_aligned32(w_dq); free_aligned32(w); free_aligned32(x); free_aligned32(xq);
+        free_aligned32(xs); free_aligned32(xsum); free_aligned32(ref); free_aligned32(out); free_aligned32(row);
+    }
+    printf("PASS test_matmul_q4x4\n");
+}
+
+static void test_fast_kernels(void) {
+    const int dims[3] = {8, 64, 128};
+    const int count = 23;
+    for (int k = 0; k < 3; k++) {
+        int dim = dims[k];
+        float *q = (float *)alloc_aligned32(4 * dim * sizeof(float));
+        float *kv = (float *)alloc_aligned32((size_t)count * dim * sizeof(float));
+        float *a = (float *)alloc_aligned32((count + 4 * dim) * sizeof(float));
+        float *b = (float *)alloc_aligned32((count + 4 * dim) * sizeof(float));
+        float *c = (float *)alloc_aligned32(dim * sizeof(float));
+        float *sn = (float *)alloc_aligned32(dim * sizeof(float));
+        fill_det(q, 4 * dim, 0x11u + dim); fill_det(kv, count * dim, 0x22u + dim);
+        for (int n = 1; n <= count; n++) {
+            attn_scores_scalar(a, q, kv, dim, n, 0.125f);
+            attn_scores(b, q, kv, dim, n, 0.125f);
+            assert_vec_near(b, a, n, 1e-5f, "attn_scores");
+            memset(a, 0, dim * sizeof(float)); memset(b, 0, dim * sizeof(float));
+            attn_mix_scalar(a, q, kv, dim, n < 4 * dim ? n : 4 * dim);
+            attn_mix(b, q, kv, dim, n < 4 * dim ? n : 4 * dim);
+            assert_vec_near(b, a, dim, 1e-5f, "attn_mix");
+        }
+        for (int i = 0; i < dim; i++) { c[i] = cosf((float)i); sn[i] = sinf((float)i); }
+        memcpy(a, q, 4 * dim * sizeof(float)); memcpy(b, q, 4 * dim * sizeof(float));
+        rope_scalar(a, 4, dim, c, sn); rope(b, 4, dim, c, sn);
+        assert_vec_near(b, a, 4 * dim, 1e-6f, "rope");
+        free_aligned32(q); free_aligned32(kv); free_aligned32(a); free_aligned32(b); free_aligned32(c); free_aligned32(sn);
+    }
+    const int n = 4096;
+    float *g = (float *)alloc_aligned32(n * sizeof(float)), *u = (float *)alloc_aligned32(n * sizeof(float));
+    float *o1 = (float *)alloc_aligned32(n * sizeof(float)), *o2 = (float *)alloc_aligned32(n * sizeof(float));
+    for (int i = 0; i < n; i++) { g[i] = (float)(i - n / 2) * 0.05f; u[i] = 1.0f; }
+    silu_mul_scalar(o1, g, u, n); silu_mul(o2, g, u, n);
+    for (int i = 0; i < n; i++) assert(fabsf(o2[i] - o1[i]) <= 2e-6f * (1.0f + fabsf(o1[i])));
+    fill_det(g, n, 0x77u);
+    assert(argmax(g, n) == argmax_scalar(g, n));
+    g[n - 1] = 1e6f; assert(argmax(g, n) == n - 1);
+    g[0] = 1e6f; assert(argmax(g, n) == 0);
+    free_aligned32(g); free_aligned32(u); free_aligned32(o1); free_aligned32(o2);
+    printf("PASS test_fast_kernels\n");
+}
+
+/* Top-p sampling must pick the same token as a full descending sort. */
+static int cmp_desc_ref(const void *a, const void *b) {
+    float x = ((const ProbIndex *)a)->prob, y = ((const ProbIndex *)b)->prob;
+    return (x < y) - (x > y);
+}
+static void test_topp_reference(void) {
+    enum { N = 2000 };
+    static float p[N]; static ProbIndex ref[N], tmp[N];
+    float sum = 0.0f;
+    for (int i = 0; i < N; i++) { p[i] = 1.0f / (float)(1 + (i * 7919) % N); p[i] *= p[i]; sum += p[i]; }
+    for (int i = 0; i < N; i++) { p[i] /= sum; ref[i].prob = p[i]; ref[i].index = i; }
+    qsort(ref, N, sizeof(ProbIndex), cmp_desc_ref);
+    for (int k = 0; k < 200; k++) {
+        float coin = (float)k / 200.0f, topp = 0.5f + 0.0024f * (float)k;
+        float cum = 0.0f, cdf = 0.0f, cut = (1.0f - topp) / (float)(N - 1);
+        int last = -1, want = -1;
+        for (int i = 0; i < N && ref[i].prob >= cut; i++) { cum += ref[i].prob; last = i; if (cum > topp) break; }
+        want = ref[last].index;
+        for (int i = 0; i <= last; i++) { cdf += ref[i].prob; if (coin * cum < cdf) { want = ref[i].index; break; } }
+        assert(sample_topp(p, N, topp, coin, tmp) == want);
+    }
+    printf("PASS test_topp_reference\n");
+}
+
 int main(void) {
     test_alloc_aligned32();
     test_altivec_dst_control();
     test_quantize_row_q8();
     test_matmul_q4_g4_zero_point();
     test_matmul_q4_g4_multi_row();
+    test_matmul_q4x4();
+    test_fast_kernels();
+    test_topp_reference();
     test_matmul_q8_0_multi_row();
     test_rmsnorm();
+    test_altivec_exp2();
     test_softmax();
     test_rope();
     test_silu_mul();
